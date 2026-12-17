@@ -1,0 +1,164 @@
+# Учебный стенд ML-инженера: PostgreSQL + MinIO (S3) + MLflow + Jupyter + model-api.
+# Запуск: docker compose up -d --build   (подробно — README.md)
+name: ml-lab
+
+services:
+  # Учебная БД (ml) и служебная база MLflow (mlflow) в одном сервере.
+  postgres:
+    image: postgres:17.12
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?заполните .env по README}
+      POSTGRES_DB: ml
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # -h 127.0.0.1: при первом запуске временный сервер слушает только сокет,
+      # поэтому проверка по TCP не даёт init-сервисам стартовать раньше времени.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "ml"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Роли, базы, схемы source_v1 / student, загрузка data/v1 и проверки. Идемпотентно.
+  db-init:
+    image: postgres:17.12
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: postgres
+      PGPASSWORD: ${POSTGRES_PASSWORD}
+      STUDENT_PASSWORD: ${STUDENT_PASSWORD:?заполните .env по README}
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD:?заполните .env по README}
+      MODEL_API_DB_PASSWORD: ${MODEL_API_DB_PASSWORD:?заполните .env по README}
+    volumes:
+      - ./bootstrap:/bootstrap:ro
+      - ./data:/data:ro
+    entrypoint: ["sh", "/bootstrap/init.sh"]
+
+  # S3-совместимое хранилище: артефакты MLflow (бакет mlflow) и ваши датасеты (бакет datasets).
+  # Образ — community-сборка MinIO (pgsty/minio): официальные образы MinIO больше не публикуются.
+  minio:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    restart: unless-stopped
+    command: ["server", "/data", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?заполните .env по README}
+    ports:
+      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
+      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # Бакеты и пользователи MinIO с минимальными правами. Идемпотентно.
+  minio-init:
+    image: pgsty/minio:RELEASE.2026-08-04T00-00-00Z
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD}
+      MLFLOW_S3_PASSWORD: ${MLFLOW_S3_PASSWORD:?заполните .env по README}
+      STUDENT_S3_PASSWORD: ${STUDENT_S3_PASSWORD:?заполните .env по README}
+    volumes:
+      - ./bootstrap:/bootstrap:ro
+    entrypoint: ["sh", "/bootstrap/minio-init.sh"]
+
+  # Трекинг экспериментов и реестр моделей. Метаданные — в базе mlflow, файлы — в MinIO.
+  # Артефакты проксируются через сервер: ключей от S3 клиентам не нужно.
+  mlflow:
+    build: images/mlflow
+    image: ml-lab-mlflow:3.18.0
+    restart: unless-stopped
+    depends_on:
+      db-init:
+        condition: service_completed_successfully
+      minio-init:
+        condition: service_completed_successfully
+    environment:
+      MLFLOW_DB_PASSWORD: ${MLFLOW_DB_PASSWORD}
+      AWS_ACCESS_KEY_ID: mlflow
+      AWS_SECRET_ACCESS_KEY: ${MLFLOW_S3_PASSWORD}
+      MLFLOW_S3_ENDPOINT_URL: http://minio:9000
+      # Фоновые задачи сервера (оценка GenAI-трейсов) стенду не нужны, а это ~1,5 ГБ памяти
+      MLFLOW_SERVER_ENABLE_JOB_EXECUTION: "false"
+    command:
+      - sh
+      - -c
+      - >-
+        exec mlflow server
+        --backend-store-uri "postgresql+psycopg2://mlflow:$$MLFLOW_DB_PASSWORD@postgres:5432/mlflow"
+        --artifacts-destination s3://mlflow
+        --serve-artifacts
+        --host 0.0.0.0 --port 5000 --workers 1
+        --allowed-hosts "mlflow,mlflow:5000,localhost,localhost:*,127.0.0.1,127.0.0.1:*"
+    ports:
+      - "127.0.0.1:${MLFLOW_PORT:-5050}:5000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+  jupyter:
+    build: images/jupyter
+    image: ml-lab-jupyter:2026-12-06
+    restart: unless-stopped
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      JUPYTER_TOKEN: ${JUPYTER_TOKEN:?заполните .env по README}
+      DATABASE_URL: postgresql+psycopg://student:${STUDENT_PASSWORD}@postgres:5432/ml
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      # Ваш пользователь MinIO: пишет в бакет datasets, читает mlflow
+      AWS_ACCESS_KEY_ID: student
+      AWS_SECRET_ACCESS_KEY: ${STUDENT_S3_PASSWORD}
+      AWS_ENDPOINT_URL: http://minio:9000
+      AWS_DEFAULT_REGION: us-east-1
+      MODEL_API_URL: http://model-api:8000
+      MLFLOW_ENABLE_ARTIFACTS_PROGRESS_BAR: "false"
+    ports:
+      - "127.0.0.1:${JUPYTER_PORT:-8888}:8888"
+    volumes:
+      - ./:/home/jovyan/work
+
+  # Сервис модели: при старте берёт из реестра models:/churn@champion,
+  # признаки читает из витрины student.churn_features. Новая версия — POST /reload или restart.
+  model-api:
+    image: ml-lab-jupyter:2026-12-06  # тот же образ, что у jupyter: его собирает сервис jupyter
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql+psycopg://model_api:${MODEL_API_DB_PASSWORD}@postgres:5432/ml
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    command: ["uvicorn", "main:app", "--app-dir", "/srv/model-api", "--host", "0.0.0.0", "--port", "8000"]
+    ports:
+      - "127.0.0.1:${MODEL_API_PORT:-8000}:8000"
+    volumes:
+      - ./services/model-api:/srv/model-api:ro
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 20s
+
+volumes:
+  pgdata:
+  miniodata:
